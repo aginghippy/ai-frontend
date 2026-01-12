@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Audio Avatar Web UI</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+
+  <style>
+    body {
+      font-family: system-ui, sans-serif;
+      padding: 20px;
+      max-width: 800px;
+      margin: auto;
+    }
+
+    textarea {
+      width: 100%;
+      height: 80px;
+      font-size: 16px;
+    }
+
+    button {
+      margin-top: 10px;
+      margin-right: 10px;
+      padding: 10px 14px;
+      font-size: 14px;
+      cursor: pointer;
+    }
+
+    #log {
+      margin-top: 20px;
+      padding: 10px;
+      background: #f6f6f6;
+      min-height: 120px;
+      white-space: pre-wrap;
+      border: 1px solid #ddd;
+    }
+  </style>
+</head>
+
+<body>
+  <h2>Audio Avatar (WebSocket)</h2>
+
+  <textarea id="textInput" placeholder="Type a question…"></textarea>
+
+  <div>
+    <button id="sendTextBtn">Send Text</button>
+    <button id="startMicBtn">Start Mic</button>
+    <button id="stopMicBtn" disabled>Stop Mic</button>
+  </div>
+
+  <div id="log"></div>
+
+  <script src="client.js"></script>
+</body>
+</html>
