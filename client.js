@@ -1,368 +1,344 @@
-// ================================
-// CONFIG
-// ================================
-const WS_URL = "ws://localhost:8000/ws"; // 🔁 PATCH if needed
-
-// ================================
-// STATE MACHINE
-// ================================
-/*
-idle       → not listening, not speaking
-listening  → mic ON, sending audio
-playing    → mic OFF, playing assistant audio
-*/
-let voiceState = "idle";
-let audioCtx = null;
-
-// ================================
-// WEBSOCKET
-// ================================
-const ws = new WebSocket(WS_URL);
-ws.binaryType = "arraybuffer";
-
-ws.onopen = () => {
-  console.log("[WS] connected");
-};
-
-ws.onclose = () => {
-  console.log("[WS] disconnected");
-};
-
-// ================================
-// AUDIO CONTEXT + MIC
-// ================================
-let audioContext;
-let micStream;
-let processorNode;
-let sourceNode;
-let sampleRate;
-
-// 🔑 PATCH: init once on user gesture
-async function initAudio() {
-  audioContext = new AudioContext();
-
-  micStream = await navigator.mediaDevices.getUserMedia({
-    audio: {
-      echoCancellation: true,
-      noiseSuppression: true,
-      autoGainControl: true,
-    },
-  });
-
-  sourceNode = audioContext.createMediaStreamSource(micStream);
-
-  processorNode = audioContext.createScriptProcessor(4096, 1, 1);
-  sourceNode.connect(processorNode);
-  processorNode.connect(audioContext.destination);
-  sampleRate = audioContext.sampleRate;
-  console.log(sampleRate);
-  processorNode.onaudioprocess = onAudioProcess;
-
-  console.log("[AUDIO] initialized");
-}
-
-
-
-// ================================
-// TURN CONTROL
-// ================================
-
-// 🔑 PATCH: call this when user presses mic / auto-listen
-function startListening() {
-  console.log("[TURN] open listening window");
-
-  ws.send(JSON.stringify({
-    type: "audio_start",
-    sample_rate: audioContext.sampleRate,
-  }));
-
-  voiceState = "listening";
-  unmuteMic();
-}
-
-
-// ================================
-// MIC CONTROL
-// ================================
-function muteMic() {
-  if (!micStream) return;
-  micStream.getAudioTracks().forEach(t => (t.enabled = false));
-}
-
-function unmuteMic() {
-  if (!micStream) return;
-  micStream.getAudioTracks().forEach(t => (t.enabled = true));
-}
-
-// ================================
-// AUDIO CAPTURE
-// ================================
-
-let pcmBuffer = [];
-
-function onAudioProcess(e) {
-  // if audio is being played - don't any resposne
-  if (voiceState !== "listening") return;
-
-  const input = e.inputBuffer.getChannelData(0);
-  pcmBuffer.push(new Float32Array(input));
-
-  if (pcmBuffer.length >= 5) { // ~100ms - send 100ms chunks - else backend gets a lot of epty frames
-    const pcm16 = mergeAndConvert(pcmBuffer);
-    ws.send(pcm16);
-    pcmBuffer = [];
-  }
-}
-
-
-/* -----------------------------
-   Helpers
------------------------------- */
-/** changes for stream **
- * Helper to merge Float32 chunks and convert to Int16 PCM.
- */
-function mergeAndConvert(chunks) {
-  let length = 0;
-  chunks.forEach(c => length += c.length);
-
-  const merged = new Float32Array(length);
-  let offset = 0;
-  chunks.forEach(c => {
-    merged.set(c, offset);
-    offset += c.length;
-  });
-
-  return floatTo16BitPCM(merged);
-}
-// 🔑 REQUIRED: Float32 → Int16
-function floatTo16BitPCM(float32Array) {
-  const buffer = new ArrayBuffer(float32Array.length * 2);
-  const view = new DataView(buffer);
-
-  let offset = 0;
-  for (let i = 0; i < float32Array.length; i++, offset += 2) {
-    let s = Math.max(-1, Math.min(1, float32Array[i]));
-    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
-  }
-
-  return buffer;
-}
-
-/** changes for stream **
- * Resample Float32 PCM from srcRate → dstRate
- * Good enough for speech, fast, stable.
- * browser playback is at 44100 - backend tts stream is at 48000
- */
-function resampleFloat32(input, srcRate, dstRate) {
-  if (srcRate === dstRate) return input;
-
-  const ratio = srcRate / dstRate;
-  const outputLength = Math.floor(input.length / ratio);
-  const output = new Float32Array(outputLength);
-
-  for (let i = 0; i < outputLength; i++) {
-    const pos = i * ratio;
-    const idx = Math.floor(pos);
-    const frac = pos - idx;
-
-    const s1 = input[idx] || 0;
-    const s2 = input[idx + 1] || s1;
-
-    output[i] = s1 + (s2 - s1) * frac;
-  }
-
-  return output;
-}
-
-// ================================
-// ASSISTANT AUDIO PLAYBACK
-// ================================
-let playbackQueue = [];
-let isPlayingAudio = false;
-let playbackNode = null; // /** changes for stream ** declare playback node */
-let currentChunk = null;   // /** changes for stream ** keep current chunk across callbacks */
-let chunkOffset = 0;       // /** changes for stream ** read pointer into currentChunk */
-let audioProcessCount = 0; // /** changes for stream ** debug counter */
-let audioStreamEnded = false; // /** changes for stream ** backend finished sending */
-/*
- * Create a dedicated AudioContext for assistant playback.
- * Must match backend TTS sample rate (48000).
- */
-function getPlaybackContext(sampleRate) {
-  if (!audioCtx) {
-    audioCtx = new AudioContext({ sampleRate });
-  }
-  return audioCtx;
-}
-
-// ================================
-// ASSISTANT AUDIO PLAYBACK (STREAMING PCM)
-// ================================
-/** changes for stream **
- * Replace WAV playback queue with PCM ring buffer playback.
+/**
+ * AudioAvatarClient
+ *
+ * Frontend controller for:
+ * - Media Plane (LiveKit / WebRTC audio)
+ * - Control Plane (WebSocket: text, intent, UI, orchestration)
+ *
+ * NOT a chatbot.
+ * Audio is just one output modality.
+ *
+ * Vanilla JS, single file, module pattern.
  */
 
+var AudioAvatarClient = (function () {
+  let audioUnlocked = false;
+  let audioContext;
+  let assistantAudioEl = null;
 
-/** changes for stream **
- * Initialize streaming playback when assistant_audio_start arrives.
- */
-async function handleAssistantAudioStart(sampleRate) {
-  console.log("[ASSISTANT] audio start (streaming)");
-
-  /** 
-   * Hard stop any previous playback (turn boundary)
-   */
-  if (playbackNode) {
-    playbackNode.disconnect();
-    playbackNode = null;
-  }
-
-  voiceState = "playing";
-  muteMic();
-  playbackQueue = [];
-
-  const ctx = getPlaybackContext(sampleRate);
-  if (ctx.state === "suspended") await ctx.resume();
-
-  console.log("[ASSISTANT] ctx =", ctx.state, ctx.sampleRate);
-
-  playbackNode = ctx.createScriptProcessor(4096, 1, 1);
-  let audioProcessCount = 0;
-  audioStreamEnded = false; // /** changes for stream ** reset per turn */
-  playbackNode.onaudioprocess = (e) => {
-    audioProcessCount++;
-    const out = e.outputBuffer.getChannelData(0);
-    let i = 0;
-    while (i < out.length) {
-      if (!currentChunk || chunkOffset >= currentChunk.length) {
-        if (playbackQueue.length === 0) {
-          out.fill(0, i);
-          return;
-        }
-        currentChunk = playbackQueue.shift();
-        chunkOffset = 0;
-      }
-
-      const remaining = currentChunk.length - chunkOffset;
-      const toCopy = Math.min(remaining, out.length - i);
-
-      out.set(
-        currentChunk.subarray(chunkOffset, chunkOffset + toCopy),
-        i
-      );
-
-      chunkOffset += toCopy;
-      i += toCopy;
-      if (audioProcessCount % 50 === 0) {
-      console.log(
-        "[ASSISTANT][onaudioprocess]",
-        "outLen =", out.length,
-        "queueLen =", playbackQueue.length,
-        "currentChunkLen =", currentChunk ? currentChunk.length : null,
-        "chunkOffset =", chunkOffset
-      );
-    }
-    }
+  // ============================================================
+  // CONFIG
+  // ============================================================
+  // renderer will have to if then - use wss://ai-avatar-dev.visuel.ly/ws - so need to hardwire renderer - 
+  // local ws://localhost:8000/ws
+  // if its dev - use wss://ai-avatar-dev.visuel.ly/ws
+  // if stg use - wss://ai-avatar-stg.visuel.ly/ws
+  // if production use - wss://ai-avatar.visuel.ly/ws
+  const Config = {
+    WS_URL: "wss://ai-avatar-dev.visuel.ly/ws",
+    //WS_URL: "ws://localhost:8000/ws",
+    LIVEKIT_URL: "wss://visuelly-u9iiuubx.livekit.cloud" // injected by backend env
   };
 
-  playbackNode.connect(ctx.destination);
-}
+  // ============================================================
+  // SHARED STATE (lightweight, explicit)
+  // ============================================================
+  const State = {
+    mode: "idle",        // idle | voice | text
+    ws: null,
+    room: null,
+    liveKitToken: null,
+    voiceStarted: false // if you send another voiceStarted - same session - will messup backend !important
+  };
 
-/** changes for stream **
- * Handle raw PCM16 chunks instead of WAV blobs.
- */
-function handleAssistantAudioChunk(arrayBuffer) {
-  console.log(
-    "[ASSISTANT] audio chunk received, bytes =",
-    arrayBuffer.byteLength
-  );
-  const pcm16 = new Int16Array(arrayBuffer);
-  const float32 = new Float32Array(pcm16.length);
+  // ============================================================
+  // Playback TTS - for safari safe
+  // ============================================================
+  const AudioOutput = (function () {
+      let audioEl = null;
 
-  for (let i = 0; i < pcm16.length; i++) {
-    float32[i] = pcm16[i] / 32768;
-  }
-  const ctx = audioCtx; // playback AudioContext
-  /** changes for stream **
-   * Resample Deepgram 48k → browser playback rate (usually 44.1k)
-   */
-  const resampled = resampleFloat32(
-    float32,
-    48000,         // Deepgram TTS sample rate
-    ctx.sampleRate // actual browser playback rate
-  );
+      function unlock() {
+        if (audioEl) return audioEl;
 
-  playbackQueue.push(resampled);
-}
+        audioEl = document.createElement("audio");
+        audioEl.autoplay = true;
+        audioEl.playsInline = true; // iOS Safari REQUIRED
+        audioEl.muted = false;
+        audioEl.volume = 1.0;
 
-/** changes for stream **
- * Cleanly stop playback and resume listening.
- */
-function handleAssistantAudioEnd() {
-  console.log("[ASSISTANT] audio end");
- 
-  audioStreamEnded = true; // /** changes for stream **/
-  /*if (playbackNode) {
-    playbackNode.disconnect();
-    playbackNode = null;
-  }
+        audioEl.srcObject = new MediaStream();
 
-  voiceState = "idle";
-  startListening();
-  */
-}
+        // MUST be called inside user gesture
+        //audioEl.play().catch(() => {});
+        audioEl.play().catch(e => console.warn("audio play failed", e));
+        console.log("[AUDIO] output unlocked");
 
-// ================================
-// TEXT DISPLAY (ALWAYS SUPPORTED)
-// ================================
-function renderAssistantText(text) {
-  console.log("[ASSISTANT TEXT]", text);
+        return audioEl;
+      }
 
-  const log = document.getElementById("assistantText");
-  if (!log) return;
+      function attachTrack(track) {
+        if (!audioEl) return;
+        audioEl.srcObject = new MediaStream([track.mediaStreamTrack]);
+        audioEl.play().catch(e => console.warn("audio play failed", e));
+      }
 
-  const p = document.createElement("p");
-  p.textContent = text;
-  log.appendChild(p);
-}
+      return {
+        unlock,
+        attachTrack
+      };
+    })();
 
 
-// ================================
-// WEBSOCKET MESSAGE HANDLER
-// ================================
-ws.onmessage = (event) => {
-  if (typeof event.data === "string") {
-    const msg = JSON.parse(event.data);
+  // ============================================================
+  // CONTROL PLANE (WebSocket)
+  // Purpose:
+  // - Text input
+  // - Intent metadata
+  // - Visual / scene instructions
+  // - Turn coordination
+  // ============================================================
+  const ControlPlane = (function () {
 
-    switch (msg.type) {
-      case "assistant_audio_start":
-        handleAssistantAudioStart(msg.sample_rate); // /** changes for stream ** pass TTS sample rate */
-        console.log(msg.sample_rate, "audtion start sample rate from backend")
-        break;
+    function init() {
+      State.ws = new WebSocket(Config.WS_URL); // listen to backend websocket
 
-      case "assistant_audio_end":
-        handleAssistantAudioEnd();
-        break;
+      State.ws.onopen = () => {
+        console.log("[WS] connected");
+      };
 
-      case "assistant_text":
-        renderAssistantText(msg.content);
-        break;
+      State.ws.onclose = () => {
+        console.log("[WS] disconnected");
+      };
+
+      State.ws.onmessage = onMessage;
     }
-  } else {
-    // 🔑 binary audio
-    handleAssistantAudioChunk(event.data);
+
+    function send(payload) {
+      State.ws.send(JSON.stringify(payload));
+    }
+
+    function onMessage(event) {
+      const msg = JSON.parse(event.data);
+      console.log("[WS] received:", msg);
+
+      switch (msg.type) {
+
+        case "assistant_text":
+          UI.renderAssistantText(msg.content);
+          break;
+
+        case "agent_state":
+          TurnManager.onAgentState(msg.state);
+          break;
+        // backend sends the browser token to the front end
+        // token used to connect to the room - in which tts and stt are present
+        case "livekit_token":
+          MediaPlane.connect(msg.token);
+          break;
+
+        case "assistant_done":
+          console.log('completed one turn')
+          break;
+
+        // future:
+        // case "scene_change":
+        // case "visual_asset":
+        // case "ui_action":
+
+        default:
+          console.warn("[WS] unhandled message", msg);
+      }
+    }
+
+    return {
+      init,
+      send
+    };
+
+  })();
+
+  // ============================================================
+  // MEDIA PLANE (LiveKit)
+  // Purpose:
+  // - Audio transport ONLY
+  // - No intent, no logic, no turns
+
+  // ============================================================
+  const MediaPlane = (function () {
+    // browser token sent by backend in json message
+    async function connect(token) {
+      State.liveKitToken = token;
+
+      // Room lifecycle - create a room
+      State.room = new LivekitClient.Room({
+        adaptiveStream: true,
+        dynacast: true
+      });
+
+      //join the room using the unique token
+      await State.room.connect(Config.LIVEKIT_URL, token);
+
+      // Publish mic ONCE (always-on, WebRTC handles duplex safely)
+      const micTrack = await LivekitClient.createLocalAudioTrack();
+      console.log('audio track created');
+      await State.room.localParticipant.publishTrack(micTrack);
+
+      // Auto-play assistant audio
+      /*State.room.on("trackSubscribed", track => {
+        if (track.kind === "audio") {
+          track.attach(); // browser handles playback
+        }
+      });*/
+      /*State.room.on("trackSubscribed", track => {
+        if (track.kind === "audio") {
+          AudioOutput.attachTrack(track);
+        }
+      })*/
+
+      State.room.on("trackSubscribed", (track, publication, participant) => {
+        if (track.kind !== "audio") {
+          console.log("[AUDIO] ignoring track not audio",track.kind);
+          return;
+        }
+
+        if (participant.isLocal) {
+          console.log("[AUDIO] ignoring local audio track (mic)");
+          return;
+        }
+
+        console.log("[AUDIO] assistant track subscribed");
+        AudioOutput.attachTrack(track);
+      });
+
+
+      console.log("[LiveKit] connected & mic published");
+    }
+
+    return {
+      connect
+    };
+
+  })();
+
+  // ============================================================
+  // TURN MANAGER
+  // Purpose:
+  // - Semantic turns (not audio hardware)
+  // - Voice vs text intent signaling
+  // ============================================================
+  const TurnManager = (function () {
+
+    function startVoiceTurn() {
+      State.mode = "voice";
+
+      ControlPlane.send({
+        type: "start_voice_turn"
+      });
+
+      console.log("[TURN] voice started");
+    }
+
+    function sendTextTurn(text) {
+      State.mode = "text";
+
+      ControlPlane.send({
+        type: "human_text_message",
+        content: text
+      });
+
+      console.log("[TURN] text sent");
+    }
+
+    function onAgentState(state) {
+      // Example states: thinking | speaking | idle
+      console.log("[AGENT STATE]", state);
+
+      if (state === "idle") {
+        State.mode = "idle";
+      }
+    }
+
+    return {
+      startVoiceTurn,
+      sendTextTurn,
+      onAgentState
+    };
+
+  })();
+
+  // ============================================================
+  // UI MODULE
+  // Purpose:
+  // - DOM wiring
+  // - Display assistant output
+  // ============================================================
+  const UI = (function () {
+
+    function init() {
+      //document.getElementById("startMicBtn").onclick = () => {
+      document.getElementById("startMicBtn").onclick = async () => {
+        console.log("[UI] Start Mic clicked");
+         // 🔑 NEW: tell backend user wants voice mode
+        /*ControlPlane.send({
+          type: "start_voice"
+        });*/
+        /*if (!audioUnlocked) {
+          audioContext = new (window.AudioContext || window.webkitAudioContext)();
+          if (audioContext.state === "suspended") {
+            await audioContext.resume();
+            console.log("[AUDIO] resdumed audioContext");
+          }
+          audioUnlocked = true;
+          console.log("[AUDIO] unlocked");
+        } else {
+          console.log("[AUDIO] already unlocked");
+        }*/
+        AudioOutput.unlock();
+        if (!State.voiceStarted) {
+          console.log("[UI] start_voice sent (first time)");
+          ControlPlane.send({
+            type: "start_voice"
+          });
+          State.voiceStarted = true;
+        } else {
+          console.log("[UI] start_voice ignored (already active)");
+        }
+        TurnManager.startVoiceTurn();
+        // dont activate the mic - until the backend responds to the start_voice with the livekit room token - since the output of the mic - will be sent to the livekit room
+      };
+
+      document.getElementById("sendTextBtn").onclick = () => {
+        const el = document.getElementById("textInput");
+        const text = el.value.trim();
+        if (!text) return;
+
+        TurnManager.sendTextTurn(text);
+        el.value = "";
+      };
+    }
+
+    function renderAssistantText(text) {
+      const log = document.getElementById("assistantText");
+      if (!log) return;
+
+      const p = document.createElement("p");
+      p.textContent = text;
+      log.appendChild(p);
+    }
+
+    return {
+      init,
+      renderAssistantText
+    };
+
+  })();
+
+  // ============================================================
+  // BOOTSTRAP
+  // ============================================================
+  function init() {
+    ControlPlane.init();
+    UI.init();
   }
-};
 
-// ================================
-// UI WIRING (EXAMPLE)
-// ================================
+  // Public API
+  return {
+    init
+  };
 
-// 🔑 PATCH: call initAudio() on user gesture (required by browser)
-document.getElementById("startMicBtn").onclick = async () => {
-  await initAudio();
-  startListening();
-};
+})();
 
-
-
+// ============================================================
+// APP START
+// ============================================================
+AudioAvatarClient.init();
