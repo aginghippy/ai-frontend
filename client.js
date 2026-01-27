@@ -59,8 +59,7 @@ var AudioAvatarClient = (function () {
         audioEl.srcObject = new MediaStream();
 
         // MUST be called inside user gesture
-        //audioEl.play().catch(() => {});
-        audioEl.play().catch(e => console.warn("audio play failed", e));
+        audioEl.play().catch(() => {});
         console.log("[AUDIO] output unlocked");
 
         return audioEl;
@@ -69,7 +68,6 @@ var AudioAvatarClient = (function () {
       function attachTrack(track) {
         if (!audioEl) return;
         audioEl.srcObject = new MediaStream([track.mediaStreamTrack]);
-        audioEl.play().catch(e => console.warn("audio play failed", e));
       }
 
       return {
@@ -152,7 +150,7 @@ var AudioAvatarClient = (function () {
   // Purpose:
   // - Audio transport ONLY
   // - No intent, no logic, no turns
-
+  
   // ============================================================
   const MediaPlane = (function () {
     // browser token sent by backend in json message
@@ -174,32 +172,11 @@ var AudioAvatarClient = (function () {
       await State.room.localParticipant.publishTrack(micTrack);
 
       // Auto-play assistant audio
-      /*State.room.on("trackSubscribed", track => {
+      State.room.on("trackSubscribed", track => {
         if (track.kind === "audio") {
           track.attach(); // browser handles playback
         }
-      });*/
-      /*State.room.on("trackSubscribed", track => {
-        if (track.kind === "audio") {
-          AudioOutput.attachTrack(track);
-        }
-      })*/
-
-      State.room.on("trackSubscribed", (track, publication, participant) => {
-        if (track.kind !== "audio") {
-          console.log("[AUDIO] ignoring track not audio",track.kind);
-          return;
-        }
-
-        if (participant.isLocal) {
-          console.log("[AUDIO] ignoring local audio track (mic)");
-          return;
-        }
-
-        console.log("[AUDIO] assistant track subscribed");
-        AudioOutput.attachTrack(track);
       });
-
 
       console.log("[LiveKit] connected & mic published");
     }
@@ -272,7 +249,7 @@ var AudioAvatarClient = (function () {
         /*ControlPlane.send({
           type: "start_voice"
         });*/
-        /*if (!audioUnlocked) {
+        if (!audioUnlocked) {
           audioContext = new (window.AudioContext || window.webkitAudioContext)();
           if (audioContext.state === "suspended") {
             await audioContext.resume();
@@ -282,8 +259,7 @@ var AudioAvatarClient = (function () {
           console.log("[AUDIO] unlocked");
         } else {
           console.log("[AUDIO] already unlocked");
-        }*/
-        AudioOutput.unlock();
+        }
         if (!State.voiceStarted) {
           console.log("[UI] start_voice sent (first time)");
           ControlPlane.send({
