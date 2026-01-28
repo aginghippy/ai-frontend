@@ -44,37 +44,7 @@ var AudioAvatarClient = (function () {
   // ============================================================
   // Playback TTS - for safari safe
   // ============================================================
-  /*const AudioOutput = (function () {
-      let audioEl = null;
 
-      function unlock() {
-        if (audioEl) return audioEl;
-
-        audioEl = document.createElement("audio");
-        audioEl.autoplay = true;
-        audioEl.playsInline = true; // iOS Safari REQUIRED
-        audioEl.muted = false;
-        audioEl.volume = 1.0;
-
-        audioEl.srcObject = new MediaStream();
-
-        // MUST be called inside user gesture
-        audioEl.play().catch(() => {});
-        console.log("[AUDIO] output unlocked");
-
-        return audioEl;
-      }
-
-      function attachTrack(track) {
-        if (!audioEl) return;
-        audioEl.srcObject = new MediaStream([track.mediaStreamTrack]);
-      }
-
-      return {
-        unlock,
-        attachTrack
-      };
-    })();*/
 
 
   // ============================================================
@@ -155,32 +125,65 @@ var AudioAvatarClient = (function () {
   const MediaPlane = (function () {
     // browser token sent by backend in json message
     async function connect(token) {
+
+  
+
       State.liveKitToken = token;
 
       // Room lifecycle - create a room
       State.room = new LivekitClient.Room({
         adaptiveStream: true,
-        dynacast: true
+        dynacast: true,
+        autoSubscribe: true
       });
 
-      //join the room using the unique token
-      await State.room.connect(Config.LIVEKIT_URL, token);
+      // Add these diagnostic listeners
+      /*State.room.on("connected", () => {
+        alert("[DEBUG] Room 'connected' event fired");
+      });
 
-      // Publish mic ONCE (always-on, WebRTC handles duplex safely)
-      const micTrack = await LivekitClient.createLocalAudioTrack();
-      console.log('audio track created');
-      await State.room.localParticipant.publishTrack(micTrack);
+      State.room.on("disconnected", () => {
+        alert("[DEBUG] Room 'disconnected' event fired");
+      });
 
+      State.room.on("participantConnected", (participant) => {
+        alert("[DEBUG] Participant connected: " + participant.identity);
+      });*/
+
+      State.room.on("trackPublished", (publication, participant) => {
+        alert("[DEBUG-1] Track published by: " + participant.identity + ", kind: " + publication.kind);
+        // Manually subscribe to audio tracks
+        /*if (publication.kind === "audio") {
+          alert("[DEBUG] Subscribing to audio track");
+          publication.setSubscribed(true);
+        }*/
+      });
+
+
+      
       // Auto-play assistant audio
       State.room.on("trackSubscribed", track => {
         if (track.kind === "audio") {
-          alert("[AUDIO] assistant track attached");
+          alert("[DEBUG-2] assistant track attached");
           console.log("[AUDIO] assistant track attached");
-          track.attach(); // browser handles playback
+          track.attach(assistantAudioEl);
+          // Explicitly trigger play (important for both Chrome and Safari)
+          assistantAudioEl.play().catch(e => {
+            console.error("[AUDIO] play failed:", e);
+            alert("[AUDIO] play failed: " + e.message);
+          });
+          //track.attach(); // browser handles playback
+        } else {
+          alert("[DEBUG] NOT audio track, kind: " + track.kind);
         }
       });
-
-      console.log("[LiveKit] connected & mic published");
+      //join the room using the unique token
+      await State.room.connect(Config.LIVEKIT_URL, token);
+      
+      // Publish mic ONCE (always-on, WebRTC handles duplex safely)
+      const micTrack = await LivekitClient.createLocalAudioTrack();
+      await State.room.localParticipant.publishTrack(micTrack);
+      alert("[DEBUG-3] Mic track created");;
     }
 
     return {
@@ -244,10 +247,16 @@ var AudioAvatarClient = (function () {
   const UI = (function () {
 
     function init() {
+      assistantAudioEl = document.createElement("audio");
+      assistantAudioEl.autoplay = true;
+      assistantAudioEl.playsInline = true; // Critical for iOS
+      assistantAudioEl.muted = false;
+      assistantAudioEl.volume = 1.0;
+      document.body.appendChild(assistantAudioEl); // Keep in DOM
       //document.getElementById("startMicBtn").onclick = () => {
       document.getElementById("startMicBtn").onclick = async () => {
         console.log("[UI] Start Mic clicked");
-        if (!assistantAudioEl) {
+        /*if (!assistantAudioEl) {
             assistantAudioEl = document.createElement("audio");
             assistantAudioEl.autoplay = true;
             assistantAudioEl.playsInline = true; // REQUIRED for iOS
@@ -261,15 +270,28 @@ var AudioAvatarClient = (function () {
             });
             console.log("[AUDIO] Safari audio unlocked in DOM 1");
             //alert("[AUDIO] Safari audio unlocked in DOM");
+        }*/
+        if (!audioContext) {
+          audioContext = new (window.AudioContext || window.webkitAudioContext)();
+        }
+  
+        if (audioContext.state === "suspended") {
+          await audioContext.resume();
         }
         if (!audioUnlocked) {
-          audioContext = new (window.AudioContext || window.webkitAudioContext)();
+          const buffer = audioContext.createBuffer(1, 1, 22050);
+          const source = audioContext.createBufferSource();
+          source.buffer = buffer;
+          source.connect(audioContext.destination);
+          source.start(0);
+          /*audioContext = new (window.AudioContext || window.webkitAudioContext)();
           if (audioContext.state === "suspended") {
             await audioContext.resume();
             console.log("[AUDIO] resdumed audioContext");
-          }
+          }*/
           audioUnlocked = true;
           console.log("[AUDIO] unlocked");
+          //alert("[AUDIO] unlocked - new code A");
         } else {
           console.log("[AUDIO] already unlocked");
         }
