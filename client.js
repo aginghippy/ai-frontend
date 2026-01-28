@@ -3,12 +3,8 @@
  *
  * Frontend controller for:
  * - Media Plane (LiveKit / WebRTC audio)
- * - Control Plane (WebSocket: text, intent, UI, orchestration)
+ * - Control Plane (WebSocket: text, intent, user_xface, orchestration)
  *
- * NOT a chatbot.
- * Audio is just one output modality.
- *
- * Vanilla JS, single file, module pattern.
  */
 
 var AudioAvatarClient = (function () {
@@ -48,15 +44,14 @@ var AudioAvatarClient = (function () {
 
 
   // ============================================================
-  // CONTROL PLANE (WebSocket)
-  // Purpose:
+  // Web socket connection to backend
   // - Text input
   // - Intent metadata
   // - Visual / scene instructions
   // - Turn coordination
   // ============================================================
-  const ControlPlane = (function () {
-
+  const ws = (function () {
+    // create connection to backend
     function init() {
       State.ws = new WebSocket(Config.WS_URL); // listen to backend websocket
 
@@ -74,26 +69,28 @@ var AudioAvatarClient = (function () {
     function send(payload) {
       State.ws.send(JSON.stringify(payload));
     }
-
+    // handle messages from backend
     function onMessage(event) {
       const msg = JSON.parse(event.data);
       console.log("[WS] received:", msg);
 
       switch (msg.type) {
-
+        // response to user query
         case "assistant_text":
-          UI.renderAssistantText(msg.content);
+          user_xface.renderLMMResponse(msg.content);
           break;
 
-        case "agent_state":
+       /* case "agent_state":
           TurnManager.onAgentState(msg.state);
-          break;
+          break;*/
+
         // backend sends the browser token to the front end
         // token used to connect to the room - in which tts and stt are present
         case "livekit_token":
-          MediaPlane.connect(msg.token);
+          livekit_xface.connect(msg.token);
           break;
 
+        // sent after every turn - but really not used in the front end
         case "assistant_done":
           console.log('completed one turn')
           break;
@@ -122,11 +119,9 @@ var AudioAvatarClient = (function () {
   // - No intent, no logic, no turns
   
   // ============================================================
-  const MediaPlane = (function () {
+  const livekit_xface = (function () {
     // browser token sent by backend in json message
     async function connect(token) {
-
-  
 
       State.liveKitToken = token;
 
@@ -137,31 +132,21 @@ var AudioAvatarClient = (function () {
         autoSubscribe: true
       });
 
-      // Add these diagnostic listeners
-      /*State.room.on("connected", () => {
-        alert("[DEBUG] Room 'connected' event fired");
-      });
+      // life-cycle event handlers - first a track is published, then a track is subscribed
+      // track is a real time mediastream produced by a participant - such as the browswer mic or the tts feed from backend
+      // stt participant will generate a track - it is a listener
+      // participants are tts, stt, and browser
 
-      State.room.on("disconnected", () => {
-        alert("[DEBUG] Room 'disconnected' event fired");
-      });
-
-      State.room.on("participantConnected", (participant) => {
-        alert("[DEBUG] Participant connected: " + participant.identity);
-      });*/
-
+      // track published fires for mic and stt
+      //  
       State.room.on("trackPublished", (publication, participant) => {
+        // publish means a remote participant is publishing a new track  to the room - but the browser is not receiving  it
         alert("[DEBUG-1] Track published by: " + participant.identity + ", kind: " + publication.kind);
-        // Manually subscribe to audio tracks
-        /*if (publication.kind === "audio") {
-          alert("[DEBUG] Subscribing to audio track");
-          publication.setSubscribed(true);
-        }*/
       });
-
-
       
-      // Auto-play assistant audio
+      // trackSubcribed means that mediastream on this client track is being received by the browser
+      // since stt is the only publisher - it means the browser is recieving stt
+      // trackSubsribed is only for remote participants
       State.room.on("trackSubscribed", track => {
         if (track.kind === "audio") {
           alert("[DEBUG-2] assistant track attached");
@@ -178,6 +163,8 @@ var AudioAvatarClient = (function () {
         }
       });
       //join the room using the unique token
+      // IMPORTANT - the connect should be initiated AFTER the life cycle event handlers have been registered 
+      // we had the connect above the life cycle registrations - and on safari the trackSubscribed fired immediately after connect - and as a result State.room.on("trackSubscribed" - code never got executed  - else there is a risk (happened on safari) tha 
       await State.room.connect(Config.LIVEKIT_URL, token);
       
       // Publish mic ONCE (always-on, WebRTC handles duplex safely)
@@ -195,15 +182,14 @@ var AudioAvatarClient = (function () {
   // ============================================================
   // TURN MANAGER
   // Purpose:
-  // - Semantic turns (not audio hardware)
-  // - Voice vs text intent signaling
+  // - sends voice or text query to the backend
   // ============================================================
   const TurnManager = (function () {
 
     function startVoiceTurn() {
       State.mode = "voice";
 
-      ControlPlane.send({
+      ws.send({
         type: "start_voice_turn"
       });
 
@@ -213,7 +199,7 @@ var AudioAvatarClient = (function () {
     function sendTextTurn(text) {
       State.mode = "text";
 
-      ControlPlane.send({
+      ws.send({
         type: "human_text_message",
         content: text
       });
@@ -221,56 +207,46 @@ var AudioAvatarClient = (function () {
       console.log("[TURN] text sent");
     }
 
-    function onAgentState(state) {
-      // Example states: thinking | speaking | idle
+    /*function onAgentState(state) {
+      
       console.log("[AGENT STATE]", state);
 
       if (state === "idle") {
         State.mode = "idle";
       }
-    }
+    }*/
 
     return {
-      startVoiceTurn,
+      startVoiceTurn, // to backend
       sendTextTurn,
-      onAgentState
+      //onAgentState
     };
 
   })();
 
   // ============================================================
-  // UI MODULE
+  // user_xface MODULE
   // Purpose:
-  // - DOM wiring
-  // - Display assistant output
+  // - creates an audio element and adds it to dom - for stt 
+  // - adds an event handler to activate the mic button
+  // - displays the text response to user query - in the text box
   // ============================================================
-  const UI = (function () {
+  
+  const user_xface = (function () {
 
     function init() {
+      // important!! for safari - need to create a dom audio element with autplay and playsInline FIRST before user gesture
       assistantAudioEl = document.createElement("audio");
       assistantAudioEl.autoplay = true;
       assistantAudioEl.playsInline = true; // Critical for iOS
       assistantAudioEl.muted = false;
       assistantAudioEl.volume = 1.0;
       document.body.appendChild(assistantAudioEl); // Keep in DOM
-      //document.getElementById("startMicBtn").onclick = () => {
-      document.getElementById("startMicBtn").onclick = async () => {
-        console.log("[UI] Start Mic clicked");
-        /*if (!assistantAudioEl) {
-            assistantAudioEl = document.createElement("audio");
-            assistantAudioEl.autoplay = true;
-            assistantAudioEl.playsInline = true; // REQUIRED for iOS
-            assistantAudioEl.muted = false;
-            assistantAudioEl.volume = 1.0;
 
-            // Safari unlock
-            //document.body.appendChild(assistantAudioEl);
-            assistantAudioEl.play().catch(e => {
-              alert("AUDIO PLAY FAILED: " + e.name);
-            });
-            console.log("[AUDIO] Safari audio unlocked in DOM 1");
-            //alert("[AUDIO] Safari audio unlocked in DOM");
-        }*/
+      // user gesture to turn on mic handler
+      document.getElementById("startMicBtn").onclick = async () => {
+        console.log("[user_xface] Start Mic clicked");
+
         if (!audioContext) {
           audioContext = new (window.AudioContext || window.webkitAudioContext)();
         }
@@ -278,31 +254,27 @@ var AudioAvatarClient = (function () {
         if (audioContext.state === "suspended") {
           await audioContext.resume();
         }
+        // for safari - play a silent note - on the audio element after the user gesture
         if (!audioUnlocked) {
           const buffer = audioContext.createBuffer(1, 1, 22050);
           const source = audioContext.createBufferSource();
           source.buffer = buffer;
           source.connect(audioContext.destination);
           source.start(0);
-          /*audioContext = new (window.AudioContext || window.webkitAudioContext)();
-          if (audioContext.state === "suspended") {
-            await audioContext.resume();
-            console.log("[AUDIO] resdumed audioContext");
-          }*/
           audioUnlocked = true;
-          console.log("[AUDIO] unlocked");
-          //alert("[AUDIO] unlocked - new code A");
+          console.log("[user_xface] unlocked");
         } else {
-          console.log("[AUDIO] already unlocked");
+          console.log("[user_xface] already unlocked");
         }
+        // the way backend knows that user has opted for voice - is by sending start_voice to backend - after user has activaited mic
         if (!State.voiceStarted) {
-          console.log("[UI] start_voice sent (first time)");
-          ControlPlane.send({
+          console.log("[user_xface] start_voice sent (first time)");
+          ws.send({
             type: "start_voice"
           });
           State.voiceStarted = true;
         } else {
-          console.log("[UI] start_voice ignored (already active)");
+          console.log("[user_xface] start_voice ignored (already active)");
         }
         TurnManager.startVoiceTurn();
         // dont activate the mic - until the backend responds to the start_voice with the livekit room token - since the output of the mic - will be sent to the livekit room
@@ -318,7 +290,7 @@ var AudioAvatarClient = (function () {
       };
     }
 
-    function renderAssistantText(text) {
+    function renderLMMResponse(text) {
       const log = document.getElementById("assistantText");
       if (!log) return;
 
@@ -329,7 +301,7 @@ var AudioAvatarClient = (function () {
 
     return {
       init,
-      renderAssistantText
+      renderLMMResponse
     };
 
   })();
@@ -338,8 +310,8 @@ var AudioAvatarClient = (function () {
   // BOOTSTRAP
   // ============================================================
   function init() {
-    ControlPlane.init();
-    UI.init();
+    ws.init();
+    user_xface.init();
   }
 
   // Public API
@@ -350,6 +322,6 @@ var AudioAvatarClient = (function () {
 })();
 
 // ============================================================
-// APP START
+// APP START - initiate websocket - and 
 // ============================================================
 AudioAvatarClient.init();
