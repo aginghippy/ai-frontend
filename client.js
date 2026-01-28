@@ -44,7 +44,7 @@ var AudioAvatarClient = (function () {
   // ============================================================
   // Playback TTS - for safari safe
   // ============================================================
-  const AudioOutput = (function () {
+  /*const AudioOutput = (function () {
       let audioEl = null;
 
       function unlock() {
@@ -74,7 +74,7 @@ var AudioAvatarClient = (function () {
         unlock,
         attachTrack
       };
-    })();
+    })();*/
 
 
   // ============================================================
@@ -174,6 +174,8 @@ var AudioAvatarClient = (function () {
       // Auto-play assistant audio
       State.room.on("trackSubscribed", track => {
         if (track.kind === "audio") {
+          alert("[AUDIO] assistant track attached");
+          console.log("[AUDIO] assistant track attached");
           track.attach(); // browser handles playback
         }
       });
@@ -245,10 +247,21 @@ var AudioAvatarClient = (function () {
       //document.getElementById("startMicBtn").onclick = () => {
       document.getElementById("startMicBtn").onclick = async () => {
         console.log("[UI] Start Mic clicked");
-         // 🔑 NEW: tell backend user wants voice mode
-        /*ControlPlane.send({
-          type: "start_voice"
-        });*/
+        if (!assistantAudioEl) {
+            assistantAudioEl = document.createElement("audio");
+            assistantAudioEl.autoplay = true;
+            assistantAudioEl.playsInline = true; // REQUIRED for iOS
+            assistantAudioEl.muted = false;
+            assistantAudioEl.volume = 1.0;
+
+            // Safari unlock
+            //document.body.appendChild(assistantAudioEl);
+            assistantAudioEl.play().catch(e => {
+              alert("AUDIO PLAY FAILED: " + e.name);
+            });
+            console.log("[AUDIO] Safari audio unlocked in DOM 1");
+            //alert("[AUDIO] Safari audio unlocked in DOM");
+        }
         if (!audioUnlocked) {
           audioContext = new (window.AudioContext || window.webkitAudioContext)();
           if (audioContext.state === "suspended") {
